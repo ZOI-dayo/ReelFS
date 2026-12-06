@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            mac_backend: none
+            suffix: ""
+          - name: macos-x86_64-macfuse
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            mac_backend: macfuse
+            suffix: "-macfuse"
+          - name: macos-aarch64-macfuse
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            mac_backend: macfuse
+            suffix: "-macfuse"
+          - name: macos-x86_64-fuse-t
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            mac_backend: fuse-t
+            suffix: "-fuse-t"
+          - name: macos-aarch64-fuse-t
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            mac_backend: fuse-t
+            suffix: "-fuse-t"
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            mac_backend: none
+            suffix: ""
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup macFUSE (macOS)
+        if: matrix.mac_backend == 'macfuse'
+        run: |
+          brew install pkgconf
+          brew install --cask macfuse
+
+      - name: Setup FUSE-T (macOS)
+        if: matrix.mac_backend == 'fuse-t'
+        run: |
+          brew install pkgconf
+          brew install --cask fuse-t
+          echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/opt/homebrew/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Build release binary
+        run: cargo build --bin reel --release --target ${{ matrix.target }}
+
+      - name: Package (Unix)
+        if: matrix.archive == 'tar.gz'
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/reel dist/reel
+          tar -czf reel-${{ github.ref_name }}-${{ matrix.target }}${{ matrix.suffix }}.tar.gz -C dist reel
+
+      - name: Package (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/reel.exe dist/reel.exe
+          Compress-Archive -Path dist/reel.exe -DestinationPath reel-${{ github.ref_name }}-${{ matrix.target }}.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reel-${{ matrix.name }}
+          path: reel-${{ github.ref_name }}-${{ matrix.target }}*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
