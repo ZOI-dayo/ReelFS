@@ -76,21 +76,19 @@ impl ReadSession {
         let mut prefetch_token_for_spawn: Option<CancellationToken> = None;
 
         {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| crate::error::ReelError::Io(std::io::Error::other("reader lock poisoned")))?;
+            let mut st = self.state.lock().map_err(|_| {
+                crate::error::ReelError::Io(std::io::Error::other("reader lock poisoned"))
+            })?;
             if let Some(prev_end) = st.last_end_offset {
-                let is_seq = offset >= prev_end
-                    && (offset - prev_end) <= SMALL_FORWARD_SKIP_TOLERANCE;
+                let is_seq =
+                    offset >= prev_end && (offset - prev_end) <= SMALL_FORWARD_SKIP_TOLERANCE;
                 if is_seq {
                     st.sequential_streak = st.sequential_streak.saturating_add(1);
                     if st.sequential_streak >= SEQUENTIAL_STREAK_THRESHOLD {
                         st.playback_mode = true;
                     }
                 } else {
-                    let is_big_jump = offset < prev_end
-                        || (offset - prev_end) > 2 * chunk_size;
+                    let is_big_jump = offset < prev_end || (offset - prev_end) > 2 * chunk_size;
                     if is_big_jump {
                         if !cache.has_cached_chunk(self.meta.file_id, start_chunk) {
                             st.prefetch_token.cancel();
@@ -153,7 +151,12 @@ impl ReadSession {
         // 4. Fetch required chunk(s)
         if start_chunk == end_chunk {
             let chunk = cache
-                .get_or_fetch_chunk(storage, self.meta.file_id, start_chunk, self.meta.compression)
+                .get_or_fetch_chunk(
+                    storage,
+                    self.meta.file_id,
+                    start_chunk,
+                    self.meta.compression,
+                )
                 .await?;
             let in_chunk_off = (offset % chunk_size) as usize;
             let avail = chunk.len().saturating_sub(in_chunk_off);

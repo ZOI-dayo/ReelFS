@@ -187,10 +187,10 @@ impl InodeTable {
             } else {
                 old_p.replacen(&old_prefix, &new_prefix, 1)
             };
-            if let Some(replaced_ino) = self.path_to_ino.remove(&new_p) {
-                if replaced_ino != ino {
-                    self.nodes.remove(&replaced_ino);
-                }
+            if let Some(replaced_ino) = self.path_to_ino.remove(&new_p)
+                && replaced_ino != ino
+            {
+                self.nodes.remove(&replaced_ino);
             }
             if let Some(node) = self.nodes.get_mut(&ino) {
                 node.path = new_p.clone();
@@ -289,7 +289,9 @@ impl ReelVfs {
     }
 
     async fn apply_flushed_meta(&self, rel_path: &str, meta: FileMeta) {
-        self.meta_cache.insert(rel_path.to_string(), meta.clone()).await;
+        self.meta_cache
+            .insert(rel_path.to_string(), meta.clone())
+            .await;
         let mut table = self.table.write().await;
         table.insert_or_update_file(rel_path, meta.total_size, meta.created_at, meta.modified_at);
     }
@@ -297,12 +299,11 @@ impl ReelVfs {
     pub async fn refresh_tree(&self, force: bool) -> Result<()> {
         {
             let guard = self.table.read().await;
-            if !force {
-                if let Some(last) = guard.last_refresh {
-                    if last.elapsed() < self.metadata_ttl {
-                        return Ok(());
-                    }
-                }
+            if !force
+                && let Some(last) = guard.last_refresh
+                && last.elapsed() < self.metadata_ttl
+            {
+                return Ok(());
             }
         }
 
@@ -431,14 +432,13 @@ impl VirtualMediaFs for ReelVfs {
         if matches!(node.kind, NodeKind::File { .. })
             && !node.pending_truncate
             && !self.is_actively_writing(&target_path).await
+            && let Ok(meta) = self.load_or_fetch_meta(&target_path).await
         {
-            if let Ok(meta) = self.load_or_fetch_meta(&target_path).await {
-                let mut attr = node.to_attr();
-                attr.size = meta.total_size;
-                attr.created_at = meta.created_at;
-                attr.modified_at = meta.modified_at;
-                return Ok(attr);
-            }
+            let mut attr = node.to_attr();
+            attr.size = meta.total_size;
+            attr.created_at = meta.created_at;
+            attr.modified_at = meta.modified_at;
+            return Ok(attr);
         }
         Ok(node.to_attr())
     }
@@ -448,14 +448,13 @@ impl VirtualMediaFs for ReelVfs {
         if matches!(node.kind, NodeKind::File { size: 0, .. })
             && !node.pending_truncate
             && !self.is_actively_writing(&node.path).await
+            && let Ok(meta) = self.load_or_fetch_meta(&node.path).await
         {
-            if let Ok(meta) = self.load_or_fetch_meta(&node.path).await {
-                let mut attr = node.to_attr();
-                attr.size = meta.total_size;
-                attr.created_at = meta.created_at;
-                attr.modified_at = meta.modified_at;
-                return Ok(attr);
-            }
+            let mut attr = node.to_attr();
+            attr.size = meta.total_size;
+            attr.created_at = meta.created_at;
+            attr.modified_at = meta.modified_at;
+            return Ok(attr);
         }
         Ok(node.to_attr())
     }
@@ -503,11 +502,7 @@ impl VirtualMediaFs for ReelVfs {
         let parent_ino = if dir_node.path.is_empty() {
             ROOT_INO
         } else {
-            let parent_path = dir_node
-                .path
-                .rsplit_once('/')
-                .map(|(p, _)| p)
-                .unwrap_or("");
+            let parent_path = dir_node.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             table
                 .path_to_ino
                 .get(parent_path)
@@ -784,14 +779,13 @@ impl VirtualMediaFs for ReelVfs {
         };
 
         let mut table = self.table.write().await;
-        if let Some(node) = table.nodes.get_mut(&ino) {
-            if let NodeKind::File {
+        if let Some(node) = table.nodes.get_mut(&ino)
+            && let NodeKind::File {
                 size, modified_at, ..
             } = &mut node.kind
-            {
-                *size = new_size;
-                *modified_at = now_unix();
-            }
+        {
+            *size = new_size;
+            *modified_at = now_unix();
         }
         Ok(written)
     }
@@ -877,13 +871,7 @@ impl VirtualMediaFs for ReelVfs {
         Ok(())
     }
 
-    async fn rename(
-        &self,
-        parent: u64,
-        name: &str,
-        new_parent: u64,
-        new_name: &str,
-    ) -> Result<()> {
+    async fn rename(&self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<()> {
         if is_os_junk_name(new_name) {
             return Err(ReelError::PermissionDenied(format!(
                 "OS metadata file rejected: {new_name}"

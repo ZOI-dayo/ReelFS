@@ -142,9 +142,7 @@ async fn test_mp4_write_pinning_and_streaming_read_seek() {
     assert!(meta.pinned_regions.len() >= 2);
     let moov_offset = (mp4.len() - 64) as u64;
     assert!(meta.pinned_regions.iter().any(|r| {
-        r.offset == moov_offset
-            && r.length == 64
-            && matches!(r.source, PinnedSource::Inline(_))
+        r.offset == moov_offset && r.length == 64 && matches!(r.source, PinnedSource::Inline(_))
     }));
 
     // Read back via VFS (head, moov at end, sequential playback, and seek)
@@ -295,9 +293,14 @@ async fn test_os_junk_rejected_and_other_files_allowed() {
         )
         .await
         .unwrap();
-    vfs.write(attr.ino, fh, 0, b"1\n00:00:01,000 --> 00:00:02,000\nHello\n")
-        .await
-        .unwrap();
+    vfs.write(
+        attr.ino,
+        fh,
+        0,
+        b"1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+    )
+    .await
+    .unwrap();
     vfs.flush(attr.ino, fh).await.unwrap();
     vfs.release(attr.ino, fh).await.unwrap();
 }
@@ -543,7 +546,9 @@ async fn test_utf8_filename_and_read_on_write_handle() {
         .await
         .unwrap();
 
-    vfs.write(attr.ino, fh, 0, b"hello-utf8-data").await.unwrap();
+    vfs.write(attr.ino, fh, 0, b"hello-utf8-data")
+        .await
+        .unwrap();
     // Reading from open write handle must succeed (FUSE-T / NFSv4 behavior)
     let peek = vfs.read(attr.ino, fh, 0, 15).await.unwrap();
     assert_eq!(&peek[..], b"hello-utf8-data");

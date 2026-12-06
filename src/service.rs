@@ -276,7 +276,9 @@ mod platform {
     pub fn status(name: &str) -> Result<()> {
         let domain = format!("gui/{}", current_uid());
         let target = format!("{domain}/{}", label(name));
-        let out = Command::new("launchctl").args(["print", &target]).output()?;
+        let out = Command::new("launchctl")
+            .args(["print", &target])
+            .output()?;
         if out.status.success() {
             println!("{}", String::from_utf8_lossy(&out.stdout));
         } else {
@@ -466,19 +468,13 @@ mod platform {
         let tr = cmd_parts.join(" ");
 
         run_checked(
-            Command::new("schtasks").args([
-                "/Create",
-                "/F",
-                "/SC",
-                "ONLOGON",
-                "/TN",
-                &tname,
-                "/TR",
-                &tr,
-            ]),
+            Command::new("schtasks")
+                .args(["/Create", "/F", "/SC", "ONLOGON", "/TN", &tname, "/TR", &tr]),
             "schtasks /Create",
         )?;
-        let _ = Command::new("schtasks").args(["/Run", "/TN", &tname]).output();
+        let _ = Command::new("schtasks")
+            .args(["/Run", "/TN", &tname])
+            .output();
         println!("Installed and started Windows scheduled task '{tname}'");
         Ok(())
     }

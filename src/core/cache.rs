@@ -30,10 +30,12 @@ impl CacheManager {
         let pinned_cap = max_cache_bytes.min(512 * 1024 * 1024);
         let pinned = Cache::builder()
             .max_capacity(pinned_cap)
-            .weigher(|_key: &Uuid, regions: &Arc<Vec<LoadedPinnedRegion>>| -> u32 {
-                let total: usize = regions.iter().map(|r| r.data.len()).sum();
-                total.clamp(64, u32::MAX as usize) as u32
-            })
+            .weigher(
+                |_key: &Uuid, regions: &Arc<Vec<LoadedPinnedRegion>>| -> u32 {
+                    let total: usize = regions.iter().map(|r| r.data.len()).sum();
+                    total.clamp(64, u32::MAX as usize) as u32
+                },
+            )
             .build();
 
         Self { chunks, pinned }

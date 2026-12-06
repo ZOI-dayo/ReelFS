@@ -97,7 +97,9 @@ impl WriteSession {
 
         if offset >= buf_start && offset + read_len as u64 <= self.expected_offset {
             let start = (offset - buf_start) as usize;
-            return Ok(Bytes::copy_from_slice(&self.buffer[start..start + read_len]));
+            return Ok(Bytes::copy_from_slice(
+                &self.buffer[start..start + read_len],
+            ));
         }
 
         for (&p_off, p_data) in &self.pending_writes {
@@ -119,22 +121,24 @@ impl WriteSession {
         if data.is_empty() {
             return Ok(());
         }
-        if let Some(ext) = self.extractor.as_mut() {
-            if let Some(ext_bytes) = ext.feed(data) {
-                self.external_header_buf.extend_from_slice(&ext_bytes);
-                while self.external_header_buf.len() >= MIN_MULTIPART_PART_BYTES {
-                    if self.external_header_upload.is_none() {
-                        let key = self.storage.header_key(self.file_id);
-                        let upload = self.storage.put_multipart(&key).await?;
-                        self.external_header_upload = Some(upload);
-                    }
-                    let part: Vec<u8> = self
-                        .external_header_buf
-                        .drain(..MIN_MULTIPART_PART_BYTES)
-                        .collect();
-                    if let Some(upload) = self.external_header_upload.as_mut() {
-                        upload.put_part(PutPayload::from_bytes(Bytes::from(part))).await?;
-                    }
+        if let Some(ext) = self.extractor.as_mut()
+            && let Some(ext_bytes) = ext.feed(data)
+        {
+            self.external_header_buf.extend_from_slice(&ext_bytes);
+            while self.external_header_buf.len() >= MIN_MULTIPART_PART_BYTES {
+                if self.external_header_upload.is_none() {
+                    let key = self.storage.header_key(self.file_id);
+                    let upload = self.storage.put_multipart(&key).await?;
+                    self.external_header_upload = Some(upload);
+                }
+                let part: Vec<u8> = self
+                    .external_header_buf
+                    .drain(..MIN_MULTIPART_PART_BYTES)
+                    .collect();
+                if let Some(upload) = self.external_header_upload.as_mut() {
+                    upload
+                        .put_part(PutPayload::from_bytes(Bytes::from(part)))
+                        .await?;
                 }
             }
         }
@@ -339,10 +343,10 @@ impl WriteSession {
 
         // Atomic swap: write new .meta first, then move old file_id to trash/
         self.storage.put_meta(&self.rel_path, &meta).await?;
-        if let Some(old_id) = self.replacing_file_id {
-            if let Err(e) = self.storage.put_trash(old_id, now).await {
-                tracing::warn!(%old_id, error = %e, "failed to write trash marker for replaced file");
-            }
+        if let Some(old_id) = self.replacing_file_id
+            && let Err(e) = self.storage.put_trash(old_id, now).await
+        {
+            tracing::warn!(%old_id, error = %e, "failed to write trash marker for replaced file");
         }
 
         self.finalized_meta = Some(meta.clone());

@@ -80,3 +80,9 @@ impl WavExtractor {
         }]
     }
 }
+
+impl Default for WavExtractor {
+    fn default() -> Self {
+        Self::new()
+    }
+}

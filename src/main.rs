@@ -16,7 +16,11 @@ use reelfs::storage::StorageClient;
 use reelfs::storage::gc::{GcOptions, run_gc};
 
 #[derive(Parser)]
-#[command(name = "reel", version, about = "ReelFS: Media-streaming FUSE filesystem backed by S3-compatible storage")]
+#[command(
+    name = "reel",
+    version,
+    about = "ReelFS: Media-streaming FUSE filesystem backed by S3-compatible storage"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -80,6 +84,7 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum ServiceAction {
     /// Install and start a background mount service
     Install {

@@ -61,8 +61,16 @@ impl Mp4Extractor {
         let mut ext_out: Option<Vec<u8>> = None;
         let mut pos = 0;
 
+        struct BoxHeaderInfo {
+            start: u64,
+            total_len: u64,
+            hdr_len: u64,
+            box_type: [u8; 4],
+            hdr_bytes: Vec<u8>,
+        }
+
         while pos < data.len() {
-            let mut box_ready: Option<(u64, u64, u64, [u8; 4], Vec<u8>)> = None;
+            let mut box_ready: Option<BoxHeaderInfo> = None;
 
             match &mut self.state {
                 State::Done => {
@@ -152,7 +160,13 @@ impl Mp4Extractor {
                             // Malformed box size; stop parsing further boxes safely
                             self.state = State::Done;
                         } else {
-                            box_ready = Some((start, size32, 8, box_type, buf.clone()));
+                            box_ready = Some(BoxHeaderInfo {
+                                start,
+                                total_len: size32,
+                                hdr_len: 8,
+                                box_type,
+                                hdr_bytes: buf.clone(),
+                            });
                         }
                     }
                 }
@@ -175,14 +189,27 @@ impl Mp4Extractor {
                         if size64 < 16 {
                             self.state = State::Done;
                         } else {
-                            box_ready = Some((start, size64, 16, btype, buf.clone()));
+                            box_ready = Some(BoxHeaderInfo {
+                                start,
+                                total_len: size64,
+                                hdr_len: 16,
+                                box_type: btype,
+                                hdr_bytes: buf.clone(),
+                            });
                         }
                     }
                 }
             }
 
-            if let Some((start, total_len, hdr_len, box_type, hdr_bytes)) = box_ready {
-                self.transition_to_box(start, total_len, hdr_len, box_type, hdr_bytes, &mut ext_out);
+            if let Some(info) = box_ready {
+                self.transition_to_box(
+                    info.start,
+                    info.total_len,
+                    info.hdr_len,
+                    info.box_type,
+                    info.hdr_bytes,
+                    &mut ext_out,
+                );
             }
         }
 
@@ -263,5 +290,11 @@ impl Mp4Extractor {
             });
         }
         self.pinned
+    }
+}
+
+impl Default for Mp4Extractor {
+    fn default() -> Self {
+        Self::new()
     }
 }

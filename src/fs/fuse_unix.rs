@@ -341,6 +341,8 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         let bsize = 65536u32;
         let blocks = 1024 * 1024 * 16u64;
-        reply.statfs(blocks, blocks, blocks, 1_000_000, 1_000_000, bsize, 255, bsize);
+        reply.statfs(
+            blocks, blocks, blocks, 1_000_000, 1_000_000, bsize, 255, bsize,
+        );
     }
 }

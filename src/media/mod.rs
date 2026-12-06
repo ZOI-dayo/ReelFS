@@ -166,20 +166,19 @@ pub fn merge_inline_regions(mut regions: Vec<PinnedRegion>) -> Vec<PinnedRegion>
 
     let mut out: Vec<PinnedRegion> = Vec::with_capacity(regions.len());
     for reg in regions {
-        if let Some(last) = out.last_mut() {
-            if let (PinnedSource::Inline(last_data), PinnedSource::Inline(cur_data)) =
+        if let Some(last) = out.last_mut()
+            && let (PinnedSource::Inline(last_data), PinnedSource::Inline(cur_data)) =
                 (&mut last.source, &reg.source)
-            {
-                let last_end = last.offset + last.length;
-                if reg.offset <= last_end {
-                    let cur_end = reg.offset + reg.length;
-                    if cur_end > last_end {
-                        let overlap = (last_end - reg.offset) as usize;
-                        last_data.extend_from_slice(&cur_data[overlap..]);
-                        last.length = cur_end - last.offset;
-                    }
-                    continue;
+        {
+            let last_end = last.offset + last.length;
+            if reg.offset <= last_end {
+                let cur_end = reg.offset + reg.length;
+                if cur_end > last_end {
+                    let overlap = (last_end - reg.offset) as usize;
+                    last_data.extend_from_slice(&cur_data[overlap..]);
+                    last.length = cur_end - last.offset;
                 }
+                continue;
             }
         }
         out.push(reg);

@@ -101,8 +101,12 @@ pub fn save_profile(profile_name: Option<&str>, profile: ProfileConfig) -> Resul
     let mut creds: CredentialsFile = if path.exists() {
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read existing {}", path.display()))?;
-        toml::from_str(&content)
-            .with_context(|| format!("failed to parse existing {} (refusing to overwrite)", path.display()))?
+        toml::from_str(&content).with_context(|| {
+            format!(
+                "failed to parse existing {} (refusing to overwrite)",
+                path.display()
+            )
+        })?
     } else {
         CredentialsFile::default()
     };

@@ -57,11 +57,5 @@ pub trait VirtualMediaFs: Send + Sync + 'static {
     async fn flush(&self, ino: u64, fh: u64) -> Result<()>;
     async fn release(&self, ino: u64, fh: u64) -> Result<()>;
     async fn unlink(&self, parent: u64, name: &str) -> Result<()>;
-    async fn rename(
-        &self,
-        parent: u64,
-        name: &str,
-        new_parent: u64,
-        new_name: &str,
-    ) -> Result<()>;
+    async fn rename(&self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<()>;
 }
