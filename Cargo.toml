@@ -2,6 +2,7 @@
 name = "reelfs"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Media-streaming specialized virtual filesystem (FUSE) backed by S3-compatible storage"
 
 [[bin]]

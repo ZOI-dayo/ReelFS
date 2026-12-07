@@ -77,7 +77,7 @@ reel mount --local-store /tmp/reelfs-store ~/reelfs-mnt
 # 登録＆即時起動（ログイン時に自動マウント）
 reel service install ~/reelfs-mnt
 
-# 状態確認・停止・再起動・アンインストール
+# 状態確認・停止・起動・アンインストール
 reel service status
 reel service stop
 reel service start
