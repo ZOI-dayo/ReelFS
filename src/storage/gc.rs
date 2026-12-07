@@ -35,10 +35,18 @@ pub async fn run_gc(storage: &StorageClient, opts: &GcOptions) -> Result<GcRepor
     let grace = opts.grace_period_secs.min(i64::MAX as u64) as i64;
     let mut report = GcReport::default();
 
-    // 1. Collect all active file_ids from meta/ first.
+    // 1. List meta/, trash/, and chunks/ in parallel.
     // Abort on any non-NotFound error so transient failures never cause live data deletion.
     let meta_prefix = storage.meta_prefix("");
-    let meta_objects = storage.list(Some(&meta_prefix)).await?;
+    let trash_prefix = storage.trash_root_prefix();
+    let chunks_root = storage.chunks_root_prefix();
+
+    let (meta_objects, trash_objects, all_chunks) = tokio::try_join!(
+        storage.list(Some(&meta_prefix)),
+        storage.list(Some(&trash_prefix)),
+        storage.list(Some(&chunks_root)),
+    )?;
+
     let meta_keys: Vec<_> = meta_objects
         .into_iter()
         .filter(|o| o.location.as_ref().ends_with(".meta"))
@@ -62,56 +70,8 @@ pub async fn run_gc(storage: &StorageClient, opts: &GcOptions) -> Result<GcRepor
         }
     }
 
-    // 2. Inspect trash/
-    let trash_prefix = storage.trash_root_prefix();
-    let trash_objects = storage.list(Some(&trash_prefix)).await?;
-    let mut trashed_ids = HashSet::new();
-
-    for obj in trash_objects {
-        let rel = storage.decoded_rel_path(&obj.location);
-        let Some(id_str) = rel.strip_prefix("trash/") else {
-            continue;
-        };
-        let Ok(file_id) = Uuid::parse_str(id_str) else {
-            continue;
-        };
-        trashed_ids.insert(file_id);
-
-        if active_ids.contains(&file_id) {
-            continue;
-        }
-
-        let deleted_at = match storage.get_bytes(&obj.location).await {
-            Ok(bytes) => ciborium::from_reader::<TrashMarker, _>(bytes.as_ref())
-                .map(|m| m.deleted_at)
-                .unwrap_or_else(|_| obj.last_modified.timestamp()),
-            Err(ReelError::Storage(object_store::Error::NotFound { .. })) => continue,
-            Err(e) => return Err(e),
-        };
-
-        if now.saturating_sub(deleted_at) >= grace {
-            let chunk_prefix = storage.chunks_file_prefix(file_id);
-            let chunks = storage.list(Some(&chunk_prefix)).await?;
-            for c in &chunks {
-                report.freed_bytes += c.size as u64;
-                report.deleted_objects += 1;
-                if !opts.dry_run {
-                    storage.delete(&c.location).await?;
-                }
-            }
-            report.deleted_objects += 1;
-            report.deleted_trashed_files += 1;
-            if !opts.dry_run {
-                storage.delete(&obj.location).await?;
-            }
-        }
-    }
-
-    // 3. Scan chunks/ for orphaned <uuid_v7> directories
-    let chunks_root = storage.chunks_root_prefix();
-    let all_chunks = storage.list(Some(&chunks_root)).await?;
+    // Group chunks/<uuid_v7>/... once upfront so trash/ and orphan passes avoid per-file list() RTTs
     let mut by_file: HashMap<Uuid, Vec<ObjectMeta>> = HashMap::new();
-
     for obj in all_chunks {
         let rel = storage.decoded_rel_path(&obj.location);
         let Some(rest) = rel.strip_prefix("chunks/") else {
@@ -125,6 +85,61 @@ pub async fn run_gc(storage: &StorageClient, opts: &GcOptions) -> Result<GcRepor
         }
     }
 
+    // 2. Inspect trash/ (fetch TrashMarkers concurrently)
+    let mut trashed_ids = HashSet::new();
+    let mut trash_candidates = Vec::new();
+    for obj in trash_objects {
+        let rel = storage.decoded_rel_path(&obj.location);
+        let Some(id_str) = rel.strip_prefix("trash/") else {
+            continue;
+        };
+        let Ok(file_id) = Uuid::parse_str(id_str) else {
+            continue;
+        };
+        trashed_ids.insert(file_id);
+        if !active_ids.contains(&file_id) {
+            trash_candidates.push((file_id, obj));
+        }
+    }
+
+    let trash_checks = stream::iter(trash_candidates)
+        .map(|(file_id, obj)| async move {
+            let deleted_at = match storage.get_bytes(&obj.location).await {
+                Ok(bytes) => ciborium::from_reader::<TrashMarker, _>(bytes.as_ref())
+                    .map(|m| m.deleted_at)
+                    .unwrap_or_else(|_| obj.last_modified.timestamp()),
+                Err(ReelError::Storage(object_store::Error::NotFound { .. })) => {
+                    return Ok::<_, ReelError>(None);
+                }
+                Err(e) => return Err(e),
+            };
+            Ok(Some((file_id, obj.location, deleted_at)))
+        })
+        .buffer_unordered(16)
+        .collect::<Vec<_>>()
+        .await;
+
+    let mut delete_keys = Vec::new();
+
+    for res in trash_checks {
+        let Some((file_id, trash_loc, deleted_at)) = res? else {
+            continue;
+        };
+        if now.saturating_sub(deleted_at) >= grace {
+            if let Some(chunks) = by_file.remove(&file_id) {
+                for c in chunks {
+                    report.freed_bytes += c.size as u64;
+                    report.deleted_objects += 1;
+                    delete_keys.push(c.location);
+                }
+            }
+            report.deleted_objects += 1;
+            report.deleted_trashed_files += 1;
+            delete_keys.push(trash_loc);
+        }
+    }
+
+    // 3. Scan remaining chunks/ for orphaned <uuid_v7> directories
     for (file_id, objs) in by_file {
         if active_ids.contains(&file_id) || trashed_ids.contains(&file_id) {
             continue;
@@ -148,10 +163,19 @@ pub async fn run_gc(storage: &StorageClient, opts: &GcOptions) -> Result<GcRepor
             for obj in objs {
                 report.freed_bytes += obj.size as u64;
                 report.deleted_objects += 1;
-                if !opts.dry_run {
-                    storage.delete(&obj.location).await?;
-                }
+                delete_keys.push(obj.location);
             }
+        }
+    }
+
+    if !opts.dry_run && !delete_keys.is_empty() {
+        let results = stream::iter(delete_keys)
+            .map(|loc| async move { storage.delete(&loc).await })
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await;
+        for res in results {
+            res?;
         }
     }
 

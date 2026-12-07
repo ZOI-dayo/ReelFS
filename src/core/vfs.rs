@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt;
 use moka::future::Cache;
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -1034,19 +1035,33 @@ impl VirtualMediaFs for ReelVfs {
                 let old_meta_dir = format!("meta/{old_path}/");
                 let new_meta_dir = format!("meta/{new_path}/");
 
-                // Copy all objects first, then delete old keys only after all copies succeed
-                let mut copied_sources = Vec::new();
+                // Copy all objects first in parallel, then delete old keys only after all copies succeed
+                let mut copy_pairs = Vec::new();
                 for obj in objects {
                     let rel = self.storage.decoded_rel_path(&obj.location);
                     if let Some(rest) = rel.strip_prefix(&old_meta_dir) {
                         let dst_rel = format!("{new_meta_dir}{rest}");
                         let dst_obj = self.storage.full_path(&dst_rel);
-                        self.storage.copy(&obj.location, &dst_obj).await?;
-                        copied_sources.push(obj.location);
+                        copy_pairs.push((obj.location, dst_obj));
                     }
                 }
-                for src in copied_sources {
-                    self.storage.delete(&src).await?;
+
+                let copy_results = futures::stream::iter(copy_pairs.iter().cloned())
+                    .map(|(src, dst)| async move { self.storage.copy(&src, &dst).await })
+                    .buffer_unordered(16)
+                    .collect::<Vec<_>>()
+                    .await;
+                for res in copy_results {
+                    res?;
+                }
+
+                let del_results = futures::stream::iter(copy_pairs.into_iter().map(|(src, _)| src))
+                    .map(|src| async move { self.storage.delete(&src).await })
+                    .buffer_unordered(16)
+                    .collect::<Vec<_>>()
+                    .await;
+                for res in del_results {
+                    res?;
                 }
 
                 let keys_to_move: Vec<String> = {

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectPath;
-use object_store::{MultipartUpload, ObjectMeta, ObjectStore, PutPayload};
+use object_store::{ClientOptions, MultipartUpload, ObjectMeta, ObjectStore, PutPayload};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -24,9 +24,47 @@ pub enum Compression {
     Zstd,
 }
 
+mod cbor_bytes_compat {
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesOrSeqVisitor;
+
+        impl<'de> de::Visitor<'de> for BytesOrSeqVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("byte string or sequence of u8")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_any(BytesOrSeqVisitor)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PinnedSource {
-    Inline(Vec<u8>),
+    Inline(#[serde(with = "cbor_bytes_compat")] Vec<u8>),
     ExternalHeader,
 }
 
@@ -77,10 +115,19 @@ impl StorageClient {
             return Err(ReelError::InvalidArgument("bucket name is required".into()));
         }
 
+        let client_opts = ClientOptions::new()
+            .with_http2_keep_alive_interval(Duration::from_secs(30))
+            .with_http2_keep_alive_timeout(Duration::from_secs(10))
+            .with_http2_keep_alive_while_idle()
+            .with_pool_idle_timeout(Duration::from_secs(90))
+            .with_connect_timeout(Duration::from_secs(10))
+            .with_timeout(Duration::from_secs(60));
+
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(&cfg.bucket)
             .with_region(&cfg.region)
-            .with_allow_http(cfg.allow_http);
+            .with_allow_http(cfg.allow_http)
+            .with_client_options(client_opts);
 
         if let Some(ep) = &cfg.endpoint {
             builder = builder.with_endpoint(ep);
@@ -361,5 +408,39 @@ mod tests {
             let decoded = client.decoded_rel_path(&key);
             assert_eq!(decoded, format!("meta/{rel}.meta"));
         }
+    }
+
+    #[test]
+    fn test_pinned_source_cbor_bytes_and_legacy_compat() {
+        #[derive(Serialize)]
+        enum LegacyPinnedSource {
+            Inline(Vec<u8>),
+        }
+
+        let sample: Vec<u8> = (0..255).cycle().take(512).collect();
+
+        // Legacy CBOR (array of integers)
+        let mut legacy_cbor = Vec::new();
+        ciborium::into_writer(
+            &LegacyPinnedSource::Inline(sample.clone()),
+            &mut legacy_cbor,
+        )
+        .unwrap();
+
+        // New CBOR (byte string)
+        let mut new_cbor = Vec::new();
+        ciborium::into_writer(&PinnedSource::Inline(sample.clone()), &mut new_cbor).unwrap();
+
+        assert!(
+            new_cbor.len() < legacy_cbor.len(),
+            "byte string encoding ({}) should be much smaller than integer array ({})",
+            new_cbor.len(),
+            legacy_cbor.len()
+        );
+
+        let dec_legacy: PinnedSource = ciborium::from_reader(legacy_cbor.as_slice()).unwrap();
+        let dec_new: PinnedSource = ciborium::from_reader(new_cbor.as_slice()).unwrap();
+        assert_eq!(dec_legacy, PinnedSource::Inline(sample.clone()));
+        assert_eq!(dec_new, PinnedSource::Inline(sample));
     }
 }
