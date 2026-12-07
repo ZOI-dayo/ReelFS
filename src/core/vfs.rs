@@ -845,11 +845,19 @@ impl VirtualMediaFs for ReelVfs {
         };
 
         if let Some((rel_path, writer)) = maybe_writer {
-            let meta = {
+            let maybe_meta = {
                 let mut guard = writer.lock().await;
-                guard.flush().await?
+                if guard.current_size() == 0 {
+                    // Defer finalizing empty files to `release()` so shell redirection (`dup2` + `close`)
+                    // does not lock out subsequent writes on the duplicated descriptor.
+                    None
+                } else {
+                    Some(guard.flush().await?)
+                }
             };
-            self.apply_flushed_meta(&rel_path, meta).await;
+            if let Some(meta) = maybe_meta {
+                self.apply_flushed_meta(&rel_path, meta).await;
+            }
         }
         Ok(())
     }
