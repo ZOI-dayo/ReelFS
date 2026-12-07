@@ -12,7 +12,7 @@ const PREFETCH_AHEAD_CHUNKS: u32 = 6;
 const SMALL_FORWARD_SKIP_TOLERANCE: u64 = 64 * 1024;
 
 pub struct ReadSession {
-    meta: FileMeta,
+    meta: Arc<FileMeta>,
     state: Mutex<ReaderState>,
 }
 
@@ -25,7 +25,7 @@ struct ReaderState {
 }
 
 impl ReadSession {
-    pub fn new(meta: FileMeta) -> Self {
+    pub fn new(meta: Arc<FileMeta>) -> Self {
         Self {
             meta,
             state: Mutex::new(ReaderState {

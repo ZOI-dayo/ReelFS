@@ -129,20 +129,21 @@ pub async fn run_gc(storage: &StorageClient, opts: &GcOptions) -> Result<GcRepor
         if active_ids.contains(&file_id) || trashed_ids.contains(&file_id) {
             continue;
         }
-        let created_secs = file_id
+        let last_mod_secs = objs
+            .iter()
+            .map(|o| o.last_modified.timestamp())
+            .max()
+            .unwrap_or(now);
+        let uuid_secs = file_id
             .get_timestamp()
             .map(|ts| {
                 let (secs, _) = ts.to_unix();
                 secs as i64
             })
-            .unwrap_or_else(|| {
-                objs.iter()
-                    .map(|o| o.last_modified.timestamp())
-                    .max()
-                    .unwrap_or(now)
-            });
+            .unwrap_or(last_mod_secs);
+        let ref_secs = uuid_secs.max(last_mod_secs);
 
-        if now.saturating_sub(created_secs) >= grace {
+        if now.saturating_sub(ref_secs) >= grace {
             report.deleted_orphaned_files += 1;
             for obj in objs {
                 report.freed_bytes += obj.size as u64;

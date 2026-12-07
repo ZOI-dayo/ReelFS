@@ -343,3 +343,23 @@ fn percent_decode_str(input: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decoded_rel_path_roundtrip_with_percent_and_unicode() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let client = StorageClient::from_store(store, Some("root".to_string()), 4);
+        for rel in [
+            "movies/sample.mp4",
+            "movies/日本語 ファイル.mp4",
+            "movies/100% legit %20 file%2F.mp4",
+        ] {
+            let key = client.meta_key(rel);
+            let decoded = client.decoded_rel_path(&key);
+            assert_eq!(decoded, format!("meta/{rel}.meta"));
+        }
+    }
+}
