@@ -324,14 +324,10 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let fs = Arc::clone(&self.fs);
-        let owned = data.to_vec();
-        self.rt.spawn(async move {
-            match fs.write(ino.0, fh.0, offset, &owned).await {
-                Ok(n) => reply.written(n as u32),
-                Err(e) => reply.error(Self::err(e)),
-            }
-        });
+        match self.rt.block_on(self.fs.write(ino.0, fh.0, offset, data)) {
+            Ok(n) => reply.written(n as u32),
+            Err(e) => reply.error(Self::err(e)),
+        }
     }
 
     fn flush(
