@@ -11,7 +11,7 @@ pub struct CredentialsFile {
     pub profiles: std::collections::HashMap<String, ProfileConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProfileConfig {
     pub bucket: String,
     pub endpoint: Option<String>,
@@ -22,7 +22,26 @@ pub struct ProfileConfig {
     pub allow_http: bool,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for ProfileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileConfig")
+            .field("bucket", &self.bucket)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field(
+                "access_key_id",
+                &self.access_key_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_http", &self.allow_http)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct StorageConfig {
     pub bucket: String,
     pub endpoint: Option<String>,
@@ -33,6 +52,28 @@ pub struct StorageConfig {
     pub prefix: Option<String>,
     pub max_concurrent_requests: usize,
     pub local_store: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageConfig")
+            .field("bucket", &self.bucket)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field(
+                "access_key_id",
+                &self.access_key_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_http", &self.allow_http)
+            .field("prefix", &self.prefix)
+            .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("local_store", &self.local_store)
+            .finish()
+    }
 }
 
 impl Default for StorageConfig {

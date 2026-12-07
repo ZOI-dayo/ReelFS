@@ -145,10 +145,10 @@ struct S3Args {
     #[arg(long, env = "AWS_REGION")]
     region: Option<String>,
     /// S3 access key ID
-    #[arg(long, env = "AWS_ACCESS_KEY_ID")]
+    #[arg(long, env = "AWS_ACCESS_KEY_ID", hide_env_values = true)]
     access_key_id: Option<String>,
     /// S3 secret access key
-    #[arg(long, env = "AWS_SECRET_ACCESS_KEY")]
+    #[arg(long, env = "AWS_SECRET_ACCESS_KEY", hide_env_values = true)]
     secret_access_key: Option<String>,
     /// Optional key prefix inside the bucket
     #[arg(long)]
