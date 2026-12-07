@@ -24,7 +24,6 @@ tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2.5"
 uuid = { version = "1.11", features = ["v7", "serde"] }
 zstd = "0.13"
 
@@ -38,3 +37,7 @@ libc = "0.2"
 
 [patch.crates-io]
 fuser = { path = "vendor/fuser" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

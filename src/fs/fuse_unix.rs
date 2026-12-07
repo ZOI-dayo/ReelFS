@@ -4,9 +4,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, LockOwner, OpenFlags as FuserOpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    TimeOrNow, WriteFlags,
+    INodeNo, InitFlags, KernelConfig, LockOwner, OpenFlags as FuserOpenFlags, Owner, RenameFlags,
+    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
+    ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use tokio::runtime::Handle;
 
@@ -31,13 +31,19 @@ impl<F: VirtualMediaFs> FuseAdapter<F> {
 
     fn err(e: ReelError) -> Errno {
         let errno = e.to_errno();
-        if !matches!(e, ReelError::NotFound(_)) {
-            tracing::warn!(error = %e, errno, "fuse operation error");
+        match &e {
+            ReelError::NotFound(_) => {}
+            ReelError::PermissionDenied(msg) if msg.starts_with("OS metadata file rejected") => {
+                tracing::debug!(error = %e, errno, "fuse ignored OS metadata file");
+            }
+            _ => {
+                tracing::warn!(error = %e, errno, "fuse operation error");
+            }
         }
         Errno::from_i32(errno)
     }
 
-    fn to_file_attr(&self, attr: &FsAttr) -> FileAttr {
+    fn to_file_attr(uid: u32, gid: u32, attr: &FsAttr) -> FileAttr {
         let kind = match attr.kind {
             FsFileType::Directory => FileType::Directory,
             FsFileType::RegularFile => FileType::RegularFile,
@@ -59,8 +65,8 @@ impl<F: VirtualMediaFs> FuseAdapter<F> {
             kind,
             perm: attr.perm,
             nlink,
-            uid: self.uid,
-            gid: self.gid,
+            uid,
+            gid,
             rdev: 0,
             blksize: 65536,
             flags: 0,
@@ -80,22 +86,46 @@ impl<F: VirtualMediaFs> FuseAdapter<F> {
 }
 
 impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
+        const TARGET_IO_BYTES: u32 = 1024 * 1024;
+        if let Err(clamped) = config.set_max_write(TARGET_IO_BYTES) {
+            let _ = config.set_max_write(clamped);
+        }
+        if let Err(clamped) = config.set_max_readahead(TARGET_IO_BYTES) {
+            let _ = config.set_max_readahead(clamped);
+        }
+        let _ = config.add_capabilities(InitFlags::FUSE_MAX_PAGES);
+        Ok(())
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let Some(name_str) = name.to_str() else {
+        let Some(name_str) = name.to_str().map(str::to_owned) else {
             reply.error(Errno::EINVAL);
             return;
         };
-        match self.rt.block_on(self.fs.lookup(parent.0, name_str)) {
-            Ok(attr) => reply.entry(&ATTR_TTL, &self.to_file_attr(&attr), Generation(0)),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        let (uid, gid) = (self.uid, self.gid);
+        self.rt.spawn(async move {
+            match fs.lookup(parent.0, &name_str).await {
+                Ok(attr) => reply.entry(
+                    &ATTR_TTL,
+                    &Self::to_file_attr(uid, gid, &attr),
+                    Generation(0),
+                ),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.rt.block_on(self.fs.getattr(ino.0)) {
-            Ok(attr) => reply.attr(&ATTR_TTL, &self.to_file_attr(&attr)),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        let (uid, gid) = (self.uid, self.gid);
+        self.rt.spawn(async move {
+            match fs.getattr(ino.0).await {
+                Ok(attr) => reply.attr(&ATTR_TTL, &Self::to_file_attr(uid, gid, &attr)),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn setattr(
@@ -117,18 +147,22 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        if let Some(new_size) = size {
-            tracing::debug!(ino = ino.0, new_size, "fuse setattr size");
-            match self.rt.block_on(self.fs.setattr_size(ino.0, new_size)) {
-                Ok(attr) => reply.attr(&ATTR_TTL, &self.to_file_attr(&attr)),
-                Err(e) => reply.error(Self::err(e)),
+        let fs = Arc::clone(&self.fs);
+        let (uid, gid) = (self.uid, self.gid);
+        self.rt.spawn(async move {
+            if let Some(new_size) = size {
+                tracing::debug!(ino = ino.0, new_size, "fuse setattr size");
+                match fs.setattr_size(ino.0, new_size).await {
+                    Ok(attr) => reply.attr(&ATTR_TTL, &Self::to_file_attr(uid, gid, &attr)),
+                    Err(e) => reply.error(Self::err(e)),
+                }
+            } else {
+                match fs.getattr(ino.0).await {
+                    Ok(attr) => reply.attr(&ATTR_TTL, &Self::to_file_attr(uid, gid, &attr)),
+                    Err(e) => reply.error(Self::err(e)),
+                }
             }
-        } else {
-            match self.rt.block_on(self.fs.getattr(ino.0)) {
-                Ok(attr) => reply.attr(&ATTR_TTL, &self.to_file_attr(&attr)),
-                Err(e) => reply.error(Self::err(e)),
-            }
-        }
+        });
     }
 
     fn readdir(
@@ -139,21 +173,24 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        match self.rt.block_on(self.fs.readdir(ino.0)) {
-            Ok(entries) => {
-                for (idx, entry) in entries.into_iter().enumerate().skip(offset as usize) {
-                    let kind = match entry.kind {
-                        FsFileType::Directory => FileType::Directory,
-                        FsFileType::RegularFile => FileType::RegularFile,
-                    };
-                    if reply.add(INodeNo(entry.ino), (idx + 1) as u64, kind, entry.name) {
-                        break;
+        let fs = Arc::clone(&self.fs);
+        self.rt.spawn(async move {
+            match fs.readdir(ino.0).await {
+                Ok(entries) => {
+                    for (idx, entry) in entries.into_iter().enumerate().skip(offset as usize) {
+                        let kind = match entry.kind {
+                            FsFileType::Directory => FileType::Directory,
+                            FsFileType::RegularFile => FileType::RegularFile,
+                        };
+                        if reply.add(INodeNo(entry.ino), (idx + 1) as u64, kind, entry.name) {
+                            break;
+                        }
                     }
+                    reply.ok();
                 }
-                reply.ok();
+                Err(e) => reply.error(Self::err(e)),
             }
-            Err(e) => reply.error(Self::err(e)),
-        }
+        });
     }
 
     fn mkdir(
@@ -166,25 +203,36 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         _owner: Owner,
         reply: ReplyEntry,
     ) {
-        let Some(name_str) = name.to_str() else {
+        let Some(name_str) = name.to_str().map(str::to_owned) else {
             reply.error(Errno::EINVAL);
             return;
         };
-        match self.rt.block_on(self.fs.mkdir(parent.0, name_str)) {
-            Ok(attr) => reply.entry(&ATTR_TTL, &self.to_file_attr(&attr), Generation(0)),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        let (uid, gid) = (self.uid, self.gid);
+        self.rt.spawn(async move {
+            match fs.mkdir(parent.0, &name_str).await {
+                Ok(attr) => reply.entry(
+                    &ATTR_TTL,
+                    &Self::to_file_attr(uid, gid, &attr),
+                    Generation(0),
+                ),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let Some(name_str) = name.to_str() else {
+        let Some(name_str) = name.to_str().map(str::to_owned) else {
             reply.error(Errno::EINVAL);
             return;
         };
-        match self.rt.block_on(self.fs.rmdir(parent.0, name_str)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        self.rt.spawn(async move {
+            match fs.rmdir(parent.0, &name_str).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn create(
@@ -199,24 +247,25 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         _owner: Owner,
         reply: ReplyCreate,
     ) {
-        let Some(name_str) = name.to_str() else {
+        let Some(name_str) = name.to_str().map(str::to_owned) else {
             reply.error(Errno::EINVAL);
             return;
         };
         let open_flags = Self::parse_open_flags(flags);
-        match self
-            .rt
-            .block_on(self.fs.create(parent.0, name_str, open_flags))
-        {
-            Ok((attr, fh)) => reply.created(
-                &ATTR_TTL,
-                &self.to_file_attr(&attr),
-                Generation(0),
-                FileHandle(fh),
-                FopenFlags::empty(),
-            ),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        let (uid, gid) = (self.uid, self.gid);
+        self.rt.spawn(async move {
+            match fs.create(parent.0, &name_str, open_flags).await {
+                Ok((attr, fh)) => reply.created(
+                    &ATTR_TTL,
+                    &Self::to_file_attr(uid, gid, &attr),
+                    Generation(0),
+                    FileHandle(fh),
+                    FopenFlags::empty(),
+                ),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn open(
@@ -229,10 +278,18 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
     ) {
         let open_flags = Self::parse_open_flags(flags.0);
         tracing::debug!(ino = ino.0, ?flags, ?open_flags, "fuse open");
-        match self.rt.block_on(self.fs.open(ino.0, open_flags)) {
-            Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fopen_flags = if open_flags.read && !open_flags.write {
+            FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH
+        } else {
+            FopenFlags::empty()
+        };
+        let fs = Arc::clone(&self.fs);
+        self.rt.spawn(async move {
+            match fs.open(ino.0, open_flags).await {
+                Ok(fh) => reply.opened(FileHandle(fh), fopen_flags),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn read(
@@ -246,13 +303,13 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        match self
-            .rt
-            .block_on(self.fs.read(ino.0, fh.0, offset, size as usize))
-        {
-            Ok(data) => reply.data(&data),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        self.rt.spawn(async move {
+            match fs.read(ino.0, fh.0, offset, size as usize).await {
+                Ok(data) => reply.data(&data),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn write(
@@ -267,10 +324,14 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.rt.block_on(self.fs.write(ino.0, fh.0, offset, data)) {
-            Ok(n) => reply.written(n as u32),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        let owned = data.to_vec();
+        self.rt.spawn(async move {
+            match fs.write(ino.0, fh.0, offset, &owned).await {
+                Ok(n) => reply.written(n as u32),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn flush(
@@ -281,10 +342,30 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        match self.rt.block_on(self.fs.flush(ino.0, fh.0)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        self.rt.spawn(async move {
+            match fs.flush(ino.0, fh.0).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let fs = Arc::clone(&self.fs);
+        self.rt.spawn(async move {
+            match fs.flush(ino.0, fh.0).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn release(
@@ -297,21 +378,27 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        match self.rt.block_on(self.fs.release(ino.0, fh.0)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        self.rt.spawn(async move {
+            match fs.release(ino.0, fh.0).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let Some(name_str) = name.to_str() else {
+        let Some(name_str) = name.to_str().map(str::to_owned) else {
             reply.error(Errno::EINVAL);
             return;
         };
-        match self.rt.block_on(self.fs.unlink(parent.0, name_str)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        self.rt.spawn(async move {
+            match fs.unlink(parent.0, &name_str).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn rename(
@@ -321,21 +408,28 @@ impl<F: VirtualMediaFs> Filesystem for FuseAdapter<F> {
         name: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
-        _flags: RenameFlags,
+        flags: RenameFlags,
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
-        let (Some(old_name), Some(new_name)) = (name.to_str(), newname.to_str()) else {
+        if !flags.is_empty() {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+        let (Some(old_name), Some(new_name)) = (
+            name.to_str().map(str::to_owned),
+            newname.to_str().map(str::to_owned),
+        ) else {
             reply.error(Errno::EINVAL);
             return;
         };
-        match self
-            .rt
-            .block_on(self.fs.rename(parent.0, old_name, newparent.0, new_name))
-        {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(Self::err(e)),
-        }
+        let fs = Arc::clone(&self.fs);
+        self.rt.spawn(async move {
+            match fs.rename(parent.0, &old_name, newparent.0, &new_name).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(Self::err(e)),
+            }
+        });
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
