@@ -421,8 +421,11 @@ mod tests {
 
         // Legacy CBOR (array of integers)
         let mut legacy_cbor = Vec::new();
-        ciborium::into_writer(&LegacyPinnedSource::Inline(sample.clone()), &mut legacy_cbor)
-            .unwrap();
+        ciborium::into_writer(
+            &LegacyPinnedSource::Inline(sample.clone()),
+            &mut legacy_cbor,
+        )
+        .unwrap();
 
         // New CBOR (byte string)
         let mut new_cbor = Vec::new();
