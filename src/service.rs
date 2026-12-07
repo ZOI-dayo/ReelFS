@@ -312,7 +312,8 @@ mod platform {
         let escaped = s
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
-            .replace('%', "%%");
+            .replace('%', "%%")
+            .replace('$', "$$");
         Ok(format!("\"{escaped}\""))
     }
 
@@ -572,5 +573,28 @@ mod tests {
         assert!(args.contains(&"prod".to_string()));
         assert!(args.contains(&"--prefix".to_string()));
         assert!(args.contains(&"videos".to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_systemd_unit_escapes_dollar_and_percent() {
+        let spec = ServiceSpec {
+            name: "test".to_string(),
+            mountpoint: PathBuf::from("/tmp/mnt$100%"),
+            profile: None,
+            bucket: None,
+            endpoint: None,
+            region: None,
+            prefix: Some("a$b%c".to_string()),
+            local_store: None,
+            cache_mb: 512,
+            chunk_mb: 4,
+            ttl_secs: 10,
+            allow_http: false,
+            allow_other: false,
+        };
+        let unit = platform::render_systemd_unit(Path::new("/usr/bin/reel"), &spec).unwrap();
+        assert!(unit.contains("/tmp/mnt$$100%%"));
+        assert!(unit.contains("a$$b%%c"));
     }
 }
