@@ -5,6 +5,7 @@ const MAX_WAV_HEADER_BYTES: usize = 1024 * 1024; // 1 MiB safety cap
 
 pub struct WavExtractor {
     buf: Vec<u8>,
+    parse_pos: usize,
     header_len: Option<usize>,
     done: bool,
 }
@@ -13,6 +14,7 @@ impl WavExtractor {
     pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(HEAD_PIN_BYTES),
+            parse_pos: 12,
             header_len: None,
             done: false,
         }
@@ -31,8 +33,8 @@ impl WavExtractor {
                 self.done = true;
                 return;
             }
-            let mut pos = 12;
-            while pos + 8 <= self.buf.len() {
+            while self.parse_pos + 8 <= self.buf.len() {
+                let pos = self.parse_pos;
                 let chunk_id = &self.buf[pos..pos + 4];
                 let chunk_size = u32::from_le_bytes([
                     self.buf[pos + 4],
@@ -50,7 +52,7 @@ impl WavExtractor {
                 }
                 // RIFF chunks are word-aligned (padded to even byte boundary)
                 let padded_size = chunk_size + (chunk_size % 2);
-                pos = match payload_start.checked_add(padded_size) {
+                self.parse_pos = match payload_start.checked_add(padded_size) {
                     Some(next) => next,
                     None => {
                         self.done = true;

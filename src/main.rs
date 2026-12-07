@@ -253,7 +253,7 @@ async fn main() -> Result<()> {
             let cfg = resolve_storage_config(&s3)?;
             let storage = StorageClient::from_config(&cfg)?;
             let opts = GcOptions {
-                grace_period_secs: grace_hours * 3600,
+                grace_period_secs: grace_hours.saturating_mul(3600),
                 dry_run,
             };
             let report = run_gc(&storage, &opts).await?;

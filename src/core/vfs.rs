@@ -214,7 +214,8 @@ pub struct ReelVfs {
     chunk_size: u32,
     metadata_ttl: Duration,
     table: RwLock<InodeTable>,
-    meta_cache: Cache<String, FileMeta>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    meta_cache: Cache<String, Arc<FileMeta>>,
     handles: RwLock<HashMap<u64, OpenHandle>>,
     next_fh: AtomicU64,
 }
@@ -227,8 +228,20 @@ impl ReelVfs {
         metadata_ttl: Duration,
     ) -> Self {
         let meta_ttl = metadata_ttl.max(Duration::from_secs(5));
+        let meta_cap = max_cache_bytes.clamp(4 * 1024 * 1024, 256 * 1024 * 1024);
         let meta_cache = Cache::builder()
-            .max_capacity(10_000)
+            .max_capacity(meta_cap)
+            .weigher(|_k: &String, v: &Arc<FileMeta>| -> u32 {
+                let pinned_bytes: usize = v
+                    .pinned_regions
+                    .iter()
+                    .map(|r| match &r.source {
+                        crate::storage::PinnedSource::Inline(b) => b.len(),
+                        crate::storage::PinnedSource::ExternalHeader => 0,
+                    })
+                    .sum();
+                pinned_bytes.saturating_add(512).min(u32::MAX as usize) as u32
+            })
             .time_to_live(meta_ttl)
             .build();
 
@@ -238,6 +251,7 @@ impl ReelVfs {
             chunk_size: chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE),
             metadata_ttl,
             table: RwLock::new(InodeTable::new()),
+            refresh_lock: tokio::sync::Mutex::new(()),
             meta_cache,
             handles: RwLock::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
@@ -289,14 +303,18 @@ impl ReelVfs {
     }
 
     async fn apply_flushed_meta(&self, rel_path: &str, meta: FileMeta) {
+        let total_size = meta.total_size;
+        let created_at = meta.created_at;
+        let modified_at = meta.modified_at;
         self.meta_cache
-            .insert(rel_path.to_string(), meta.clone())
+            .insert(rel_path.to_string(), Arc::new(meta))
             .await;
         let mut table = self.table.write().await;
-        table.insert_or_update_file(rel_path, meta.total_size, meta.created_at, meta.modified_at);
+        table.insert_or_update_file(rel_path, total_size, created_at, modified_at);
     }
 
     pub async fn refresh_tree(&self, force: bool) -> Result<()> {
+        let _refresh_guard = self.refresh_lock.lock().await;
         {
             let guard = self.table.read().await;
             if !force
@@ -330,6 +348,21 @@ impl ReelVfs {
 
         let active_writes = self.active_write_paths().await;
 
+        let uncached_candidates: Vec<String> = {
+            let table = self.table.read().await;
+            remote_files
+                .iter()
+                .filter(|f| !table.path_to_ino.contains_key(*f))
+                .cloned()
+                .collect()
+        };
+        let mut cached_metas: HashMap<String, Arc<FileMeta>> = HashMap::new();
+        for f in uncached_candidates {
+            if let Some(m) = self.meta_cache.get(&f).await {
+                cached_metas.insert(f, m);
+            }
+        }
+
         let to_remove: Vec<String> = {
             let mut table = self.table.write().await;
 
@@ -341,7 +374,7 @@ impl ReelVfs {
             for f in &remote_files {
                 Self::ensure_ancestors(&mut table, f, &mut all_dirs);
                 if !table.path_to_ino.contains_key(f) {
-                    if let Some(m) = self.meta_cache.get(f).await {
+                    if let Some(m) = cached_metas.get(f) {
                         table.insert_or_update_file(f, m.total_size, m.created_at, m.modified_at);
                     } else {
                         table.insert_or_update_file(f, 0, 0, 0);
@@ -376,13 +409,13 @@ impl ReelVfs {
         Ok(())
     }
 
-    async fn load_or_fetch_meta(&self, rel_path: &str) -> Result<FileMeta> {
+    async fn load_or_fetch_meta(&self, rel_path: &str) -> Result<Arc<FileMeta>> {
         if let Some(m) = self.meta_cache.get(rel_path).await {
             return Ok(m);
         }
-        let meta = self.storage.get_meta(rel_path).await?;
+        let meta = Arc::new(self.storage.get_meta(rel_path).await?);
         self.meta_cache
-            .insert(rel_path.to_string(), meta.clone())
+            .insert(rel_path.to_string(), Arc::clone(&meta))
             .await;
         {
             let mut table = self.table.write().await;
@@ -746,10 +779,19 @@ impl VirtualMediaFs for ReelVfs {
                         let idx = (offset / cs) as u32;
                         let chunk = self
                             .cache
-                            .get_or_fetch_chunk(&self.storage, file_id, idx, compression)
+                            .get_or_fetch_chunk(
+                                &self.storage,
+                                file_id,
+                                idx,
+                                compression,
+                                chunk_size,
+                            )
                             .await?;
                         let in_off = (offset % cs) as usize;
-                        let avail = chunk.len().saturating_sub(in_off);
+                        if in_off >= chunk.len() {
+                            return Ok(Bytes::new());
+                        }
+                        let avail = chunk.len() - in_off;
                         let take = avail.min(read_len);
                         Ok(chunk.slice(in_off..in_off + take))
                     }
@@ -908,6 +950,11 @@ impl VirtualMediaFs for ReelVfs {
 
         match old_node.kind {
             NodeKind::File { .. } => {
+                if self.is_actively_writing(&old_path).await {
+                    return Err(ReelError::Busy(format!(
+                        "cannot rename file while write handle is open: {old_path}"
+                    )));
+                }
                 let target_ino = {
                     let table = self.table.read().await;
                     table.path_to_ino.get(&new_path).copied()
@@ -947,6 +994,16 @@ impl VirtualMediaFs for ReelVfs {
                 self.refresh_tree(true).await?;
                 let old_dir_prefix = format!("{old_path}/");
                 let new_dir_prefix = format!("{new_path}/");
+
+                let active_writes = self.active_write_paths().await;
+                if active_writes
+                    .iter()
+                    .any(|p| p == &old_path || p.starts_with(&old_dir_prefix))
+                {
+                    return Err(ReelError::Busy(format!(
+                        "cannot rename directory while a file inside is being written: {old_path}"
+                    )));
+                }
 
                 if new_path.starts_with(&old_dir_prefix) {
                     return Err(ReelError::InvalidArgument(format!(

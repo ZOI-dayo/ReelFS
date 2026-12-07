@@ -26,6 +26,9 @@ pub enum ReelError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    #[error("resource busy: {0}")]
+    Busy(String),
+
     #[error("storage error: {0}")]
     Storage(#[from] object_store::Error),
 
@@ -50,6 +53,7 @@ impl ReelError {
             ReelError::PermissionDenied(_) => libc::EACCES,
             ReelError::NotSupported(_) => libc::EOPNOTSUPP,
             ReelError::InvalidArgument(_) => libc::EINVAL,
+            ReelError::Busy(_) => libc::EBUSY,
             ReelError::Storage(_) | ReelError::Serialization(_) | ReelError::Io(_) => libc::EIO,
         }
     }

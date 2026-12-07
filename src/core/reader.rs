@@ -12,7 +12,7 @@ const PREFETCH_AHEAD_CHUNKS: u32 = 6;
 const SMALL_FORWARD_SKIP_TOLERANCE: u64 = 64 * 1024;
 
 pub struct ReadSession {
-    meta: FileMeta,
+    meta: Arc<FileMeta>,
     state: Mutex<ReaderState>,
 }
 
@@ -25,7 +25,7 @@ struct ReaderState {
 }
 
 impl ReadSession {
-    pub fn new(meta: FileMeta) -> Self {
+    pub fn new(meta: Arc<FileMeta>) -> Self {
         Self {
             meta,
             state: Mutex::new(ReaderState {
@@ -131,6 +131,7 @@ impl ReadSession {
         if let Some(token) = prefetch_token_for_spawn {
             let file_id = self.meta.file_id;
             let compression = self.meta.compression;
+            let cs = self.meta.chunk_size;
             for idx in to_prefetch {
                 let st_clone = storage.clone();
                 let cache_clone = Arc::clone(cache);
@@ -138,7 +139,7 @@ impl ReadSession {
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = tok.cancelled() => {}
-                        res = cache_clone.get_or_fetch_chunk(&st_clone, file_id, idx, compression) => {
+                        res = cache_clone.get_or_fetch_chunk(&st_clone, file_id, idx, compression, cs) => {
                             if let Err(e) = res {
                                 tracing::debug!(%file_id, chunk = idx, error = %e, "prefetch failed");
                             }
@@ -156,29 +157,47 @@ impl ReadSession {
                     self.meta.file_id,
                     start_chunk,
                     self.meta.compression,
+                    self.meta.chunk_size,
                 )
                 .await?;
             let in_chunk_off = (offset % chunk_size) as usize;
-            let avail = chunk.len().saturating_sub(in_chunk_off);
+            if in_chunk_off >= chunk.len() {
+                return Ok(Bytes::new());
+            }
+            let avail = chunk.len() - in_chunk_off;
             let take = avail.min(read_len);
             return Ok(chunk.slice(in_chunk_off..in_chunk_off + take));
         }
+
+        let chunks = futures::future::try_join_all((start_chunk..=end_chunk).map(|idx| {
+            cache.get_or_fetch_chunk(
+                storage,
+                self.meta.file_id,
+                idx,
+                self.meta.compression,
+                self.meta.chunk_size,
+            )
+        }))
+        .await?;
 
         let mut out = BytesMut::with_capacity(read_len);
         let mut cur_offset = offset;
         let mut remaining = read_len;
 
-        for idx in start_chunk..=end_chunk {
-            let chunk = cache
-                .get_or_fetch_chunk(storage, self.meta.file_id, idx, self.meta.compression)
-                .await?;
+        for chunk in chunks {
             let in_chunk_off = (cur_offset % chunk_size) as usize;
-            let avail = chunk.len().saturating_sub(in_chunk_off);
+            if in_chunk_off >= chunk.len() {
+                break;
+            }
+            let avail = chunk.len() - in_chunk_off;
             let take = avail.min(remaining);
+            if take == 0 {
+                break;
+            }
             out.extend_from_slice(&chunk[in_chunk_off..in_chunk_off + take]);
             cur_offset += take as u64;
             remaining -= take;
-            if remaining == 0 || take == 0 {
+            if remaining == 0 {
                 break;
             }
         }

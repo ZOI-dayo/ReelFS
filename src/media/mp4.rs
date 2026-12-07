@@ -1,6 +1,8 @@
 use crate::media::{HEAD_PIN_BYTES, MAX_INLINE_PIN_BYTES};
 use crate::storage::{PinnedRegion, PinnedSource};
 
+const MAX_EXTERNAL_MOOV_BYTES: u64 = 128 * 1024 * 1024;
+
 #[derive(Debug)]
 enum State {
     ReadingBoxHeader {
@@ -82,7 +84,7 @@ impl Mp4Extractor {
                         self.offset += (data.len() - pos) as u64;
                         break;
                     }
-                    let skip = (*remaining as usize).min(data.len() - pos);
+                    let skip = (*remaining).min((data.len() - pos) as u64) as usize;
                     pos += skip;
                     self.offset += skip as u64;
                     *remaining -= skip as u64;
@@ -99,7 +101,7 @@ impl Mp4Extractor {
                     remaining,
                     data: moov_data,
                 } => {
-                    let take = (*remaining as usize).min(data.len() - pos);
+                    let take = (*remaining).min((data.len() - pos) as u64) as usize;
                     moov_data.extend_from_slice(&data[pos..pos + take]);
                     pos += take;
                     self.offset += take as u64;
@@ -121,7 +123,7 @@ impl Mp4Extractor {
                     total_len,
                     remaining,
                 } => {
-                    let take = (*remaining as usize).min(data.len() - pos);
+                    let take = (*remaining).min((data.len() - pos) as u64) as usize;
                     ext_out
                         .get_or_insert_with(Vec::new)
                         .extend_from_slice(&data[pos..pos + take]);
@@ -248,7 +250,7 @@ impl Mp4Extractor {
                         data: moov_data,
                     };
                 }
-            } else {
+            } else if total_len <= MAX_EXTERNAL_MOOV_BYTES {
                 ext_out
                     .get_or_insert_with(Vec::new)
                     .extend_from_slice(&header_bytes);
@@ -262,6 +264,9 @@ impl Mp4Extractor {
                         remaining,
                     };
                 }
+            } else {
+                // Unusually large moov (> 128 MiB): skip external header upload to bound memory/storage
+                self.state = State::Done;
             }
         } else if remaining == 0 {
             self.state = State::ReadingBoxHeader {
