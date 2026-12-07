@@ -136,16 +136,16 @@ fn decompress_zstd_bounded(raw: &[u8], max_bytes: usize) -> Result<Bytes> {
                 ),
             )));
         }
-        let mut dec = zstd::bulk::Decompressor::new()
-            .map_err(|e| ReelError::Io(std::io::Error::other(e)))?;
+        let mut dec =
+            zstd::bulk::Decompressor::new().map_err(|e| ReelError::Io(std::io::Error::other(e)))?;
         let out = dec
             .decompress(raw, content_size as usize)
             .map_err(|e| ReelError::Io(std::io::Error::other(e)))?;
         return Ok(Bytes::from(out));
     }
 
-    let decoder = zstd::stream::Decoder::new(raw)
-        .map_err(|e| ReelError::Io(std::io::Error::other(e)))?;
+    let decoder =
+        zstd::stream::Decoder::new(raw).map_err(|e| ReelError::Io(std::io::Error::other(e)))?;
     let mut out = Vec::new();
     decoder
         .take((max_bytes as u64).saturating_add(1))

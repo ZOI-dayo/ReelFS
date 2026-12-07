@@ -440,12 +440,18 @@ mod tests {
         session.write(0, b"AAAA_BBBB").await.unwrap();
         // Partial overlap within in-memory buffer: [4..12) overwrites "_BBBB" with "CCCCC" and appends "DDD"
         session.write(4, b"CCCCCDDD").await.unwrap();
-        assert_eq!(session.read_in_memory(0, 12).unwrap().as_ref(), b"AAAACCCCCDDD");
+        assert_eq!(
+            session.read_in_memory(0, 12).unwrap().as_ref(),
+            b"AAAACCCCCDDD"
+        );
 
         // Advance past 16 bytes so chunk 0 [0..16) is flushed to in_flight
         session.write(12, b"EEEEFFFF").await.unwrap();
         // Partially overlapping write reaching back into committed chunk 0 [0..16) must fail
         let err = session.write(10, b"1234567890").await;
-        assert!(err.is_err(), "overlapping write into committed chunk must fail");
+        assert!(
+            err.is_err(),
+            "overlapping write into committed chunk must fail"
+        );
     }
 }
