@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use object_store::{MultipartUpload, PutPayload};
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::error::{ReelError, Result};
@@ -15,6 +15,13 @@ const MAX_CONCURRENT_CHUNK_UPLOADS: usize = 4;
 const MAX_REORDER_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 const MIN_MULTIPART_PART_BYTES: usize = 5 * 1024 * 1024; // S3/R2 minimum non-final part size
 
+#[derive(Debug, Clone)]
+enum SessionState {
+    Active,
+    Flushed(FileMeta),
+    Failed(String),
+}
+
 pub struct WriteSession {
     rel_path: String,
     file_id: Uuid,
@@ -22,7 +29,7 @@ pub struct WriteSession {
     chunk_size: u32,
     compression: Compression,
     storage: StorageClient,
-    buffer: Vec<u8>,
+    buffer: BytesMut,
     expected_offset: u64,
     pending_writes: BTreeMap<u64, Vec<u8>>,
     pending_bytes: usize,
@@ -30,10 +37,10 @@ pub struct WriteSession {
     next_chunk_index: u32,
     extractor: Option<StreamExtractor>,
     external_header_upload: Option<Box<dyn MultipartUpload>>,
-    external_header_buf: Vec<u8>,
-    in_flight: Vec<JoinHandle<Result<()>>>,
+    external_header_buf: BytesMut,
+    in_flight: JoinSet<Result<()>>,
     upload_sem: Arc<Semaphore>,
-    finalized_meta: Option<FileMeta>,
+    state: SessionState,
 }
 
 impl WriteSession {
@@ -54,7 +61,7 @@ impl WriteSession {
             chunk_size,
             compression,
             storage,
-            buffer: Vec::with_capacity((chunk_size as usize).min(4 * 1024 * 1024)),
+            buffer: BytesMut::with_capacity((chunk_size as usize).min(4 * 1024 * 1024)),
             expected_offset: 0,
             pending_writes: BTreeMap::new(),
             pending_bytes: 0,
@@ -62,10 +69,10 @@ impl WriteSession {
             next_chunk_index: 0,
             extractor: Some(extractor),
             external_header_upload: None,
-            external_header_buf: Vec::new(),
-            in_flight: Vec::new(),
+            external_header_buf: BytesMut::new(),
+            in_flight: JoinSet::new(),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNK_UPLOADS)),
-            finalized_meta: None,
+            state: SessionState::Active,
         }
     }
 
@@ -131,14 +138,12 @@ impl WriteSession {
                     let upload = self.storage.put_multipart(&key).await?;
                     self.external_header_upload = Some(upload);
                 }
-                let part: Vec<u8> = self
+                let part = self
                     .external_header_buf
-                    .drain(..MIN_MULTIPART_PART_BYTES)
-                    .collect();
+                    .split_to(MIN_MULTIPART_PART_BYTES)
+                    .freeze();
                 if let Some(upload) = self.external_header_upload.as_mut() {
-                    upload
-                        .put_part(PutPayload::from_bytes(Bytes::from(part)))
-                        .await?;
+                    upload.put_part(PutPayload::from_bytes(part)).await?;
                 }
             }
         }
@@ -148,8 +153,8 @@ impl WriteSession {
 
         let chunk_sz = self.chunk_size as usize;
         while self.buffer.len() >= chunk_sz {
-            let chunk_bytes: Vec<u8> = self.buffer.drain(..chunk_sz).collect();
-            self.spawn_chunk_upload(Bytes::from(chunk_bytes)).await?;
+            let chunk_bytes = self.buffer.split_to(chunk_sz).freeze();
+            self.spawn_chunk_upload(chunk_bytes).await?;
         }
         Ok(())
     }
@@ -172,10 +177,18 @@ impl WriteSession {
     }
 
     pub async fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize> {
-        if self.finalized_meta.is_some() {
-            return Err(ReelError::NotSupported(
-                "cannot write to an already flushed file".into(),
-            ));
+        match &self.state {
+            SessionState::Flushed(_) => {
+                return Err(ReelError::NotSupported(
+                    "cannot write to an already flushed file".into(),
+                ));
+            }
+            SessionState::Failed(msg) => {
+                return Err(ReelError::Io(std::io::Error::other(format!(
+                    "write session already failed: {msg}"
+                ))));
+            }
+            SessionState::Active => {}
         }
         if data.is_empty() {
             return Ok(0);
@@ -231,6 +244,15 @@ impl WriteSession {
 
         // Partially overlapping tail extending past expected_offset
         let skip = (self.expected_offset - offset) as usize;
+        let buf_start = self.expected_offset - self.buffer.len() as u64;
+        if offset < buf_start {
+            return Err(ReelError::NotSupported(format!(
+                "random write not supported (expected offset {}, got {})",
+                self.expected_offset, offset
+            )));
+        }
+        let start_in_buf = (offset - buf_start) as usize;
+        self.buffer[start_in_buf..start_in_buf + skip].copy_from_slice(&data[..skip]);
         self.append_sequential(&data[skip..]).await?;
         self.drain_pending().await?;
         Ok(data.len())
@@ -251,12 +273,12 @@ impl WriteSession {
         let file_id = self.file_id;
         let compression = self.compression;
 
-        let handle = tokio::spawn(async move {
+        self.in_flight.spawn(async move {
             let _permit = permit;
             let payload = match compression {
                 Compression::None => raw,
                 Compression::Zstd => tokio::task::spawn_blocking(move || {
-                    zstd::encode_all(raw.as_ref(), 3)
+                    zstd::encode_all(raw.as_ref(), 1)
                         .map(Bytes::from)
                         .map_err(|e| ReelError::Io(std::io::Error::other(e)))
                 })
@@ -267,60 +289,77 @@ impl WriteSession {
             storage.put_bytes(&key, payload).await
         });
 
-        self.in_flight.push(handle);
         Ok(())
+    }
+
+    async fn fail_and_abort(&mut self, err: ReelError) -> ReelError {
+        self.abort().await;
+        self.state = SessionState::Failed(err.to_string());
+        err
     }
 
     /// Idempotent flush: uploads remaining buffer, awaits all chunks, and atomically writes `.meta`.
     pub async fn flush(&mut self) -> Result<FileMeta> {
-        if let Some(meta) = &self.finalized_meta {
-            return Ok(meta.clone());
+        match &self.state {
+            SessionState::Flushed(meta) => return Ok(meta.clone()),
+            SessionState::Failed(msg) => {
+                return Err(ReelError::Io(std::io::Error::other(format!(
+                    "write session already failed: {msg}"
+                ))));
+            }
+            SessionState::Active => {}
         }
 
-        self.drain_pending().await?;
+        if let Err(e) = self.drain_pending().await {
+            return Err(self.fail_and_abort(e).await);
+        }
         if !self.pending_writes.is_empty() {
-            return Err(ReelError::Io(std::io::Error::other(format!(
+            let err = ReelError::Io(std::io::Error::other(format!(
                 "incomplete write with gap at offset {}",
                 self.expected_offset
-            ))));
+            )));
+            return Err(self.fail_and_abort(err).await);
         }
 
         if !self.buffer.is_empty() {
-            let rem = std::mem::take(&mut self.buffer);
-            self.spawn_chunk_upload(Bytes::from(rem)).await?;
+            let rem = self.buffer.split().freeze();
+            if let Err(e) = self.spawn_chunk_upload(rem).await {
+                return Err(self.fail_and_abort(e).await);
+            }
         }
 
-        let handles = std::mem::take(&mut self.in_flight);
-        for (i, h) in handles.into_iter().enumerate() {
-            match h.await {
+        while let Some(res) = self.in_flight.join_next().await {
+            match res {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    let _ = i;
-                    self.abort().await;
-                    return Err(e);
+                    return Err(self.fail_and_abort(e).await);
                 }
                 Err(e) => {
-                    self.abort().await;
-                    return Err(ReelError::Io(std::io::Error::other(e)));
+                    return Err(self
+                        .fail_and_abort(ReelError::Io(std::io::Error::other(e)))
+                        .await);
                 }
             }
         }
 
         if !self.external_header_buf.is_empty() {
-            let rem = Bytes::from(std::mem::take(&mut self.external_header_buf));
+            let rem = self.external_header_buf.split().freeze();
             if let Some(upload) = self.external_header_upload.as_mut() {
                 if let Err(e) = upload.put_part(PutPayload::from_bytes(rem)).await {
-                    self.abort().await;
-                    return Err(ReelError::Storage(e));
+                    return Err(self.fail_and_abort(ReelError::Storage(e)).await);
                 }
             } else {
                 let key = self.storage.header_key(self.file_id);
-                self.storage.put_bytes(&key, rem).await?;
+                if let Err(e) = self.storage.put_bytes(&key, rem).await {
+                    return Err(self.fail_and_abort(e).await);
+                }
             }
         }
 
-        if let Some(mut upload) = self.external_header_upload.take() {
-            upload.complete().await?;
+        if let Some(mut upload) = self.external_header_upload.take()
+            && let Err(e) = upload.complete().await
+        {
+            return Err(self.fail_and_abort(ReelError::Storage(e)).await);
         }
 
         let pinned_regions = self
@@ -342,23 +381,71 @@ impl WriteSession {
         };
 
         // Atomic swap: write new .meta first, then move old file_id to trash/
-        self.storage.put_meta(&self.rel_path, &meta).await?;
+        if let Err(e) = self.storage.put_meta(&self.rel_path, &meta).await {
+            return Err(self.fail_and_abort(e).await);
+        }
         if let Some(old_id) = self.replacing_file_id
             && let Err(e) = self.storage.put_trash(old_id, now).await
         {
             tracing::warn!(%old_id, error = %e, "failed to write trash marker for replaced file");
         }
 
-        self.finalized_meta = Some(meta.clone());
+        self.state = SessionState::Flushed(meta.clone());
         Ok(meta)
     }
 
     pub async fn abort(&mut self) {
-        for h in self.in_flight.drain(..) {
-            h.abort();
-        }
+        self.in_flight.abort_all();
         if let Some(mut upload) = self.external_header_upload.take() {
             let _ = upload.abort().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_storage() -> StorageClient {
+        StorageClient::from_store(Arc::new(object_store::memory::InMemory::new()), None, 4)
+    }
+
+    #[tokio::test]
+    async fn test_flush_failure_prevents_recommit() {
+        let storage = mem_storage();
+        let mut session = WriteSession::new("video.bin".into(), None, 64, storage.clone());
+
+        session.write(0, b"hello").await.unwrap();
+        // Leave a gap at offset 5..10
+        session.write(10, b"world").await.unwrap();
+
+        let err1 = session.flush().await;
+        assert!(err1.is_err(), "first flush must fail on gap");
+
+        // Subsequent flush (e.g. FUSE release after failed flush) must also fail
+        let err2 = session.flush().await;
+        assert!(err2.is_err(), "second flush after failure must still fail");
+
+        assert!(
+            storage.get_meta("video.bin").await.is_err(),
+            "failed session must never commit .meta"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_overlapping_tail_write_updates_buffer_and_rejects_committed() {
+        let storage = mem_storage();
+        let mut session = WriteSession::new("data.bin".into(), None, 16, storage.clone());
+
+        session.write(0, b"AAAA_BBBB").await.unwrap();
+        // Partial overlap within in-memory buffer: [4..12) overwrites "_BBBB" with "CCCCC" and appends "DDD"
+        session.write(4, b"CCCCCDDD").await.unwrap();
+        assert_eq!(session.read_in_memory(0, 12).unwrap().as_ref(), b"AAAACCCCCDDD");
+
+        // Advance past 16 bytes so chunk 0 [0..16) is flushed to in_flight
+        session.write(12, b"EEEEFFFF").await.unwrap();
+        // Partially overlapping write reaching back into committed chunk 0 [0..16) must fail
+        let err = session.write(10, b"1234567890").await;
+        assert!(err.is_err(), "overlapping write into committed chunk must fail");
     }
 }
