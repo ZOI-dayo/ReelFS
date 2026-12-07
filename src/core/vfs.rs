@@ -746,10 +746,19 @@ impl VirtualMediaFs for ReelVfs {
                         let idx = (offset / cs) as u32;
                         let chunk = self
                             .cache
-                            .get_or_fetch_chunk(&self.storage, file_id, idx, compression)
+                            .get_or_fetch_chunk(
+                                &self.storage,
+                                file_id,
+                                idx,
+                                compression,
+                                chunk_size,
+                            )
                             .await?;
                         let in_off = (offset % cs) as usize;
-                        let avail = chunk.len().saturating_sub(in_off);
+                        if in_off >= chunk.len() {
+                            return Ok(Bytes::new());
+                        }
+                        let avail = chunk.len() - in_off;
                         let take = avail.min(read_len);
                         Ok(chunk.slice(in_off..in_off + take))
                     }

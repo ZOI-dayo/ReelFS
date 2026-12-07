@@ -96,7 +96,9 @@ impl CacheManager {
         file_id: Uuid,
         chunk_idx: u32,
         compression: Compression,
+        chunk_size: u32,
     ) -> Result<Bytes> {
+        let max_decompressed = chunk_size.max(1) as usize;
         self.chunks
             .try_get_with((file_id, chunk_idx), async move {
                 let key = storage.chunk_key(file_id, chunk_idx);
@@ -105,9 +107,7 @@ impl CacheManager {
                     Compression::None => Ok(raw),
                     Compression::Zstd => {
                         let decompressed = tokio::task::spawn_blocking(move || {
-                            zstd::decode_all(raw.as_ref())
-                                .map(Bytes::from)
-                                .map_err(|e| ReelError::Io(std::io::Error::other(e)))
+                            decompress_zstd_bounded(raw.as_ref(), max_decompressed)
                         })
                         .await
                         .map_err(|e| ReelError::Io(std::io::Error::other(e)))??;
@@ -121,5 +121,58 @@ impl CacheManager {
 
     pub async fn invalidate_file(&self, file_id: Uuid) {
         self.pinned.invalidate(&file_id).await;
+    }
+}
+
+fn decompress_zstd_bounded(raw: &[u8], max_bytes: usize) -> Result<Bytes> {
+    use std::io::Read;
+
+    if let Ok(Some(content_size)) = zstd::zstd_safe::get_frame_content_size(raw) {
+        if content_size > max_bytes as u64 {
+            return Err(ReelError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "zstd frame content size ({content_size}) exceeds chunk limit ({max_bytes})"
+                ),
+            )));
+        }
+        let mut dec = zstd::bulk::Decompressor::new()
+            .map_err(|e| ReelError::Io(std::io::Error::other(e)))?;
+        let out = dec
+            .decompress(raw, content_size as usize)
+            .map_err(|e| ReelError::Io(std::io::Error::other(e)))?;
+        return Ok(Bytes::from(out));
+    }
+
+    let decoder = zstd::stream::Decoder::new(raw)
+        .map_err(|e| ReelError::Io(std::io::Error::other(e)))?;
+    let mut out = Vec::new();
+    decoder
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| ReelError::Io(std::io::Error::other(e)))?;
+    if out.len() > max_bytes {
+        return Err(ReelError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("zstd decompressed stream exceeds chunk limit ({max_bytes})"),
+        )));
+    }
+    Ok(Bytes::from(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decompress_zstd_bounded_rejects_oversized() {
+        let big = vec![b'A'; 1024];
+        let compressed = zstd::encode_all(big.as_slice(), 1).unwrap();
+        let ok = decompress_zstd_bounded(&compressed, 1024);
+        assert!(ok.is_ok());
+        assert_eq!(ok.unwrap().len(), 1024);
+
+        let err = decompress_zstd_bounded(&compressed, 512);
+        assert!(err.is_err(), "oversized zstd frame must be rejected");
     }
 }
