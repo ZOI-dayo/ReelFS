@@ -105,3 +105,11 @@ reel gc
 └── trash/
     └── <uuid_v7>            # 削除・上書き時の猶予期間マーカー
 ```
+
+## `vendor/fuser` パッチについて
+
+macOS の [FUSE-T](https://www.fuse-t.org/) 環境での動作互換性を確保するため、[Cargo.toml](Cargo.toml) の `[patch.crates-io]` 経由で [vendor/fuser](vendor/fuser)（`fuser 0.19.0` ベース）に以下のパッチを適用しています（関連 Issue: [cberner/fuser#761](https://github.com/cberner/fuser/issues/761)）。
+
+1. **FUSE-T の検出（`vendor/fuser/build.rs`）**: macOS で `fuse`（macFUSE）が見つからない場合に `pkg-config` で `fuse-t` をフォールバック検出。
+2. **ストリームソケット I/O 対応（`vendor/fuser/src/channel.rs`）**: FUSE-T が `/dev/fuse` ではなく `SOCK_STREAM` ソケットを使うため、`is_socket` 判定・ヘッダ長に基づくフレーミング読み書き・送受信ロックを追加。
+3. **`FUSE_INIT` / `FUSE_RENAME` レイアウト互換（`vendor/fuser/src/ll/request.rs`）**: ネゴシエーション後のマイナーバージョンに応じた `fuse_init_out` サイズ返却、および FUSE-T（8 バイト）と macFUSE（16 バイト）双方の `fuse_rename_in` に対応。
