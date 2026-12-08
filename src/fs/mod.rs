@@ -1,4 +1,6 @@
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+pub mod fuse_macos;
+#[cfg(target_os = "linux")]
 pub mod fuse_unix;
 #[cfg(windows)]
 pub mod winfsp_win;
