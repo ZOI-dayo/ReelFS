@@ -284,7 +284,7 @@ async fn main() -> Result<()> {
                 Duration::from_secs(ttl_secs),
             ));
 
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
                 use fuser::{Config, MountOption, Session, SessionACL};
                 let rt = tokio::runtime::Handle::current();
@@ -296,7 +296,6 @@ async fn main() -> Result<()> {
                 ];
                 if allow_other {
                     config.acl = SessionACL::All;
-                    #[cfg(target_os = "linux")]
                     config.mount_options.push(MountOption::AutoUnmount);
                 }
                 tracing::info!(mountpoint = %mountpoint.display(), "mounting ReelFS");
@@ -331,26 +330,67 @@ async fn main() -> Result<()> {
                 let mp = mountpoint.clone();
                 let umount_res = tokio::task::spawn_blocking(move || unmounter.unmount()).await;
                 if matches!(umount_res, Ok(Err(_)) | Err(_)) {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = tokio::process::Command::new("diskutil")
-                            .arg("unmount")
-                            .arg("force")
-                            .arg(&mp)
-                            .status()
-                            .await;
+                    let _ = tokio::process::Command::new("fusermount3")
+                        .arg("-uz")
+                        .arg(&mp)
+                        .status()
+                        .await;
+                }
+
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        let _ = join.join();
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let rt = tokio::runtime::Handle::current();
+                tracing::info!(mountpoint = %mountpoint.display(), "mounting ReelFS");
+                let session =
+                    fs::fuse_macos::MacosFuseSession::mount(vfs, rt, &mountpoint, allow_other)?;
+                let unmounter = session.unmount_callable();
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+                let join = std::thread::spawn(move || {
+                    let res = session.run();
+                    let _ = done_tx.send(res);
+                });
+
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("received SIGINT, unmounting ReelFS");
                     }
-                    #[cfg(target_os = "linux")]
-                    {
-                        let _ = tokio::process::Command::new("fusermount3")
-                            .arg("-uz")
-                            .arg(&mp)
-                            .status()
-                            .await;
+                    _ = sigterm.recv() => {
+                        tracing::info!("received SIGTERM, unmounting ReelFS");
+                    }
+                    res = done_rx => {
+                        match res {
+                            Ok(Ok(())) => tracing::info!("FUSE session ended cleanly"),
+                            Ok(Err(e)) => return Err(e).context("FUSE session exited with error"),
+                            Err(_) => anyhow::bail!("FUSE session thread terminated unexpectedly"),
+                        }
+                        return Ok(());
                     }
                 }
 
-                // Wait briefly for the FUSE loop thread to exit instead of hanging forever
+                let mp = mountpoint.clone();
+                if tokio::task::spawn_blocking(move || unmounter.unmount())
+                    .await
+                    .is_err()
+                {
+                    let _ = tokio::process::Command::new("diskutil")
+                        .arg("unmount")
+                        .arg("force")
+                        .arg(&mp)
+                        .status()
+                        .await;
+                }
+
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
                     tokio::task::spawn_blocking(move || {
