@@ -39,6 +39,12 @@ fn macos_build() {
 
     let mut build = cc::Build::new();
     build.file("src/fs/fuse_macos_shim.c");
+    build.define("_FILE_OFFSET_BITS", Some("64"));
+    for (k, v) in &lib.defines {
+        if k != "_FILE_OFFSET_BITS" {
+            build.define(k, v.as_deref());
+        }
+    }
     for inc in &lib.include_paths {
         build.include(inc);
     }
